@@ -1,0 +1,89 @@
+name: "Forgejo OIDC Registry Login"
+description: "Exchanges a Forgejo OIDC token and logs in to the Forgejo Container Registry"
+
+inputs:
+  audience:
+    description: "Audience string from the Forgejo Actions (Local) Authorized Integration"
+    required: false
+    default: ${{ var.OIDC_ACTOR }}
+  registry:
+    description: "Registry URL or hostname (defaults to the current Forgejo instance)"
+    required: false
+    default: ${{ forgejo.server_url }}
+  username:
+    description: "Username passed to the registry (Forgejo validates the JWT regardless of username)"
+    required: false
+    default: ${{ forgejo.actor }}
+  logout:
+    description: "Log out of the Docker registry at the end of the job"
+    required: false
+    default: "true"
+
+outputs:
+  registry_host:
+    description: "Sanitized registry hostname (without http:// or https://)"
+    value: ${{ steps.meta.outputs.registry_host }}
+  image_prefix:
+    description: "Lowercase <registry_host>/<owner>/<repo> ready for image tagging"
+    value: ${{ steps.meta.outputs.image_prefix }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve registry hostname and lowercase image path
+      id: meta
+      shell: bash
+      env:
+        RAW_REGISTRY: ${{ inputs.registry }}
+        RAW_REPO: ${{ forgejo.repository }}
+      run: |
+        set -euo pipefail
+
+        # Strip scheme and trailing slash so Docker accepts the registry host
+        HOST="${RAW_REGISTRY#https://}"
+        HOST="${HOST#http://}"
+        HOST="${HOST%/}"
+
+        # OCI image paths must be lowercase
+        LOWER_REPO=$(printf '%s' "$RAW_REPO" | tr '[:upper:]' '[:lower:]')
+
+        echo "registry_host=${HOST}" >> "$FORGEJO_OUTPUT"
+        echo "image_prefix=${HOST}/${LOWER_REPO}" >> "$FORGEJO_OUTPUT"
+
+    - name: Request OIDC JWT from Forgejo
+      id: oidc
+      shell: bash
+      env:
+        OIDC_AUDIENCE: ${{ inputs.audience }}
+      run: |
+        set -euo pipefail
+
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "::error::OIDC environment variables are missing. Add 'enable-openid-connect: true' to your calling workflow or job."
+          exit 1
+        fi
+
+        # URL-encode the audience value safely (handles colons in u:2:uuid)
+        ENCODED_AUD=$(jq -rn --arg aud "$OIDC_AUDIENCE" '$aud | @uri')
+
+        JWT=$(curl -fsSL \
+          -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+          "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${ENCODED_AUD}" \
+          | jq -r '.value')
+
+        if [ -z "$JWT" ] || [ "$JWT" = "null" ]; then
+          echo "::error::Failed to retrieve OIDC JWT for audience '${OIDC_AUDIENCE}'."
+          exit 1
+        fi
+
+        # Redact JWT from all runner logs before passing to outputs
+        echo "::add-mask::${JWT}"
+        echo "jwt=${JWT}" >> "$FORGEJO_OUTPUT"
+
+    - name: Log in to Forgejo Container Registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ steps.meta.outputs.registry_host }}
+        username: ${{ inputs.username }}
+        password: ${{ steps.oidc.outputs.jwt }}
+        logout: ${{ inputs.logout }}
