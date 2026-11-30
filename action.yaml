@@ -5,7 +5,7 @@ inputs:
   audience:
     description: "Audience string from the Forgejo Actions (Local) Authorized Integration"
     required: false
-    default: ${{ var.OIDC_ACTOR }}
+    default: forgejo-actions
   registry:
     description: "Registry URL or hostname (defaults to the current Forgejo instance)"
     required: false
